@@ -70,6 +70,8 @@ help_info() {
         Show this help message and exit
       -e, --episode, -r, --range
         Specify the number of episodes to watch
+      -a, --all
+        Select all episodes from 1 to latest
       --dub
         Play dubbed version
       --rofi
@@ -665,6 +667,7 @@ while [ $# -gt 0 ]; do
             ep_no="$2"
             shift
             ;;
+        -a | --all) ep_no="1--1" ;;
         --dub) mode="dub" ;;
         --no-detach) no_detach=1 ;;
         --exit-after-play) exit_after_play=1 && no_detach=1 ;;
