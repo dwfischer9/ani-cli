@@ -366,10 +366,11 @@ get_episode_url() {
         select_quality "$quality"
     fi
     if printf "%s" "$ep_list" | grep -q "^$ep_no$"; then
-        [ -z "$episode" ] && die "Episode is released, but no valid sources!"
+        [ -z "$episode" ] && return 2
     else
-        [ -z "$episode" ] && die "Episode not released!"
+        [ -z "$episode" ] && return 3
     fi
+    return 0
 }
 
 # search the query and give results
@@ -473,7 +474,23 @@ download() {
 play_episode() {
     [ "$log_episode" = 1 ] && [ "$player_function" != "debug" ] && [ "$player_function" != "download" ] && command -v logger >/dev/null && logger -t ani-cli "${allanime_title}${ep_no}"
     [ "$skip_intro" = 1 ] && skip_flag="$(ani-skip -q "$mal_id" -e "$ep_no")"
-    [ -z "$episode" ] && get_episode_url
+    if [ -z "$episode" ]; then
+        get_episode_url
+        fetch_status=$?
+        if [ "$fetch_status" -eq 2 ]; then
+            printf "\33[2K\r\033[1;33mSkipping episode %s: released but no valid sources\033[0m\n" "$ep_no" 1>&2
+            missing_episodes="${missing_episodes}${ep_no} (no valid sources)\n"
+            return 0
+        elif [ "$fetch_status" -eq 3 ]; then
+            printf "\33[2K\r\033[1;33mSkipping episode %s: not released\033[0m\n" "$ep_no" 1>&2
+            missing_episodes="${missing_episodes}${ep_no} (not released)\n"
+            return 0
+        elif [ "$fetch_status" -ne 0 ]; then
+            printf "\33[2K\r\033[1;33mSkipping episode %s: source fetch error\033[0m\n" "$ep_no" 1>&2
+            missing_episodes="${missing_episodes}${ep_no} (fetch error)\n"
+            return 0
+        fi
+    fi
     # shellcheck disable=SC2086
     case "$player_function" in
         debug)
@@ -531,6 +548,7 @@ play() {
         [ -z "$end" ] && end=$(printf "%s\n" "$ep_no" | tail -n1)
         range=$(printf "%s\n" "$ep_list" | sed -nE "/^${start}\$/,/^${end}\$/p")
         [ -z "$range" ] && die "Invalid range!"
+        [ "$player_function" = "download" ] && prefetch_bulk_sources
         for i in $range; do
             tput clear
             ep_no=$i
@@ -543,6 +561,68 @@ play() {
     fi
     # moves up to stored position and deletes to end
     [ "$player_function" != "debug" ] && [ "$player_function" != "download" ] && tput rc && tput ed
+}
+
+prefetch_bulk_sources() {
+    prefetch_dir="$(mktemp -d)"
+    printf "\33[2K\r\033[1;34mPrefetching sources for bulk download...\033[0m\n"
+
+    # shellcheck disable=SC2086
+    for i in $range; do
+        (
+            ep_no="$i"
+            episode=""
+            subtitle=""
+            subs_flag=""
+            refr_flag=""
+            links=""
+            get_episode_url
+            status=$?
+            printf "%s\t%s\n" "$i" "$status" >"$prefetch_dir/$i.status"
+        ) &
+    done
+    wait
+
+    prefetch_missing=""
+    prefetch_ok=0
+    prefetch_fail=0
+
+    # shellcheck disable=SC2086
+    for i in $range; do
+        status_line="$(cat "$prefetch_dir/$i.status" 2>/dev/null || true)"
+        status="$(printf "%s" "$status_line" | cut -f2)"
+        case "$status" in
+            0) prefetch_ok=$((prefetch_ok + 1)) ;;
+            2)
+                prefetch_fail=$((prefetch_fail + 1))
+                prefetch_missing="${prefetch_missing}${i} (no valid sources)\n"
+                ;;
+            3)
+                prefetch_fail=$((prefetch_fail + 1))
+                prefetch_missing="${prefetch_missing}${i} (not released)\n"
+                ;;
+            *)
+                prefetch_fail=$((prefetch_fail + 1))
+                prefetch_missing="${prefetch_missing}${i} (fetch error)\n"
+                ;;
+        esac
+    done
+
+    rm -rf "$prefetch_dir"
+
+    printf "\033[1;34mPrefetch summary:\033[0m %s available, %s missing\n" "$prefetch_ok" "$prefetch_fail"
+    if [ -n "$prefetch_missing" ]; then
+        printf "\033[1;33mWill likely skip:\033[0m\n%b" "$prefetch_missing"
+        printf "\033[1;33mContinue download anyway? [y/N]: \033[0m"
+        read -r prefetch_confirm
+        case "$prefetch_confirm" in
+            y|Y|yes|YES) ;;
+            *)
+                printf "\033[1;31mAborted by user due to missing episodes.\033[0m\n"
+                exit 1
+                ;;
+        esac
+    fi
 }
 
 # MAIN
@@ -585,6 +665,7 @@ jellyfin_year=""
 jellyfin_season="${ANI_CLI_JELLYFIN_SEASON:-1}"
 fast_mode=0
 pick_source_mode=0
+missing_episodes=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -755,6 +836,7 @@ tput sc
 
 # playback & loop
 play
+[ -n "$missing_episodes" ] && printf "\n\033[1;33mSkipped episodes:\033[0m\n%b" "$missing_episodes" 1>&2
 [ "$player_function" = "download" ] || [ "$player_function" = "debug" ] && exit 0
 
 while cmd=$(printf "next\nreplay\nprevious\nselect\nchange_quality\nquit" | nth "Playing episode $ep_no of $title... "); do
@@ -772,6 +854,7 @@ while cmd=$(printf "next\nreplay\nprevious\nselect\nchange_quality\nquit" | nth 
     [ -z "$ep_no" ] && die "Out of range"
     play
 done
+[ -n "$missing_episodes" ] && printf "\n\033[1;33mSkipped episodes:\033[0m\n%b" "$missing_episodes" 1>&2
 
 # ani-cli
 #
