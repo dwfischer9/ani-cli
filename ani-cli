@@ -100,6 +100,8 @@ help_info() {
         Season number for Jellyfin naming (default: 1)
       --fast
         Faster source fetching: shorter timeouts, preferred providers first
+      --pick-source
+        Interactively pick source/quality from fetched links per episode
     Some example usages:
       %s -q 720p banana fish
       %s --skip --skip-title \"one piece\" -S 2 one piece
@@ -231,15 +233,29 @@ select_quality() {
     esac
     [ -z "$result" ] && printf "Specified quality not found, defaulting to best\n" 1>&2 && result=$(printf "%s" "$links" | head -n1)
 
-    # add refr,sub flags for m3u8 and refr flag for yt
-    printf '%s' "$result" | grep -q "cc>" && subtitle="$(printf '%s' "$links" | sed -nE 's|subtitle >(.*)|\1|p')" &&
-        [ -n "$subtitle" ] && subs_flag="--sub-file=$subtitle"
-    printf '%s' "$result" | grep -q "cc>" && m3u8_refr="$(printf '%s' "$links" | sed -nE 's|m3u8_refr >(.*)|\1|p')" && refr_flag="--referrer=$m3u8_refr"
-    printf "%s" "$result" | grep -q "tools.fast4speed.rsvp" && refr_flag="--referrer=$allanime_refr"
+    apply_selected_result "$result"
+}
 
-    ! (printf '%s' "$result" | grep -qE "(cc>|tools.fast4speed.rsvp)") && unset refr_flag
-    ! (printf '%s' "$result" | grep -q "cc>") && unset subs_flag
-    episode=$(printf "%s" "$result" | cut -d'>' -f2)
+apply_selected_result() {
+    selected="$1"
+    # add refr,sub flags for m3u8 and refr flag for yt
+    printf '%s' "$selected" | grep -q "cc>" && subtitle="$(printf '%s' "$links" | sed -nE 's|subtitle >(.*)|\1|p')" &&
+        [ -n "$subtitle" ] && subs_flag="--sub-file=$subtitle"
+    printf '%s' "$selected" | grep -q "cc>" && m3u8_refr="$(printf '%s' "$links" | sed -nE 's|m3u8_refr >(.*)|\1|p')" && refr_flag="--referrer=$m3u8_refr"
+    printf "%s" "$selected" | grep -q "tools.fast4speed.rsvp" && refr_flag="--referrer=$allanime_refr"
+
+    ! (printf '%s' "$selected" | grep -qE "(cc>|tools.fast4speed.rsvp)") && unset refr_flag
+    ! (printf '%s' "$selected" | grep -q "cc>") && unset subs_flag
+    episode=$(printf "%s" "$selected" | cut -d'>' -f2)
+}
+
+pick_source_interactive() {
+    source_rows="$(printf "%s\n" "$links" | sed '/^subtitle >/d;/^m3u8_refr >/d' | sed '/^$/d')"
+    [ -z "$source_rows" ] && return 1
+    selected="$(printf "%s\n" "$source_rows" | launcher "" "Pick source/quality: ")"
+    [ -z "$selected" ] && return 1
+    apply_selected_result "$selected"
+    return 0
 }
 
 decode_tobeparsed() {
@@ -342,7 +358,11 @@ get_episode_url() {
         links=$(cat "$cache_dir"/* | sort -g -r -s)
     fi
     rm -r "$cache_dir"
-    select_quality "$quality"
+    if [ "$pick_source_mode" = 1 ]; then
+        pick_source_interactive || select_quality "$quality"
+    else
+        select_quality "$quality"
+    fi
     if printf "%s" "$ep_list" | grep -q "^$ep_no$"; then
         [ -z "$episode" ] && die "Episode is released, but no valid sources!"
     else
@@ -442,7 +462,7 @@ download() {
             # shellcheck disable=SC2086
             out_dir="$(dirname "$out_media")"
             out_name="$(basename "$out_media")"
-            aria2c --referer="$allanime_refr" --enable-rpc=false --check-certificate=false --continue $iSH_DownFix --summary-interval=0 -x 16 -s 16 "$1" --dir="$out_dir" -o "$out_name" --download-result=hide
+            aria2c --referer="$allanime_refr" --enable-rpc=false --check-certificate=false --continue $iSH_DownFix --summary-interval=0 -x 16 -s 16 --file-allocation=none "$1" --dir="$out_dir" -o "$out_name" --download-result=hide
             ;;
     esac
     [ "$jellyfin_mode" = 1 ] && printf "\033[1;32mSaved:\033[0m %s\n" "$out_media"
@@ -562,6 +582,7 @@ jellyfin_name=""
 jellyfin_year=""
 jellyfin_season="${ANI_CLI_JELLYFIN_SEASON:-1}"
 fast_mode=0
+pick_source_mode=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -624,6 +645,7 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --fast) fast_mode=1 ;;
+        --pick-source) pick_source_mode=1 ;;
         -D | --delete)
             : >"$histfile"
             exit 0
