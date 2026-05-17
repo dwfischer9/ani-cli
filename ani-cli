@@ -98,6 +98,8 @@ help_info() {
         Optional show year used in Jellyfin folder/file naming
       --jellyfin-season <number>
         Season number for Jellyfin naming (default: 1)
+      --fast
+        Faster source fetching: shorter timeouts, preferred providers first
     Some example usages:
       %s -q 720p banana fish
       %s --skip --skip-title \"one piece\" -S 2 one piece
@@ -167,7 +169,7 @@ episode_code() {
 
 # extract the video links from response of embed urls, extract mp4 links form m3u8 lists
 get_links() {
-    response="$(curl -e "$allanime_refr" -s "https://${allanime_base}$*" -A "$agent")"
+    response="$(curl --connect-timeout 6 --max-time "${ANI_CLI_FETCH_TIMEOUT:-20}" -e "$allanime_refr" -s "https://${allanime_base}$*" -A "$agent")"
     episode_link="$(printf '%s' "$response" | sed 's|},{|\
 |g' | sed -nE 's|.*link":"([^"]*)".*"resolutionStr":"([^"]*)".*|\2 >\1|p;s|.*hls","url":"([^"]*)".*"hardsub_lang":"en-US".*|\1|p')"
 
@@ -183,7 +185,7 @@ get_links() {
             m3u8_refr=$(printf '%s' "$response" | sed -nE 's|.*Referer":"([^"]*)".*|\1|p') && printf '%s\n' "m3u8_refr >$m3u8_refr" >"$cache_dir/m3u8_refr"
             extract_link=$(printf "%s" "$episode_link" | head -1 | cut -d'>' -f2)
             relative_link=$(printf "%s" "$extract_link" | sed 's|[^/]*$||')
-            m3u8_streams="$(curl -e "$m3u8_refr" -s "$extract_link" -A "$agent")"
+            m3u8_streams="$(curl --connect-timeout 6 --max-time "${ANI_CLI_FETCH_TIMEOUT:-20}" -e "$m3u8_refr" -s "$extract_link" -A "$agent")"
             printf "%s" "$m3u8_streams" | grep -q "EXTM3U" && printf "%s" "$m3u8_streams" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d' |
                 sed "s|>|cc>${relative_link}|g" | sort -nr
             printf '%s' "$response" | sed -nE 's|.*"subtitles":\[\{"lang":"en","label":"English","default":"default","src":"([^"]*)".*|subtitle >\1|p' >"$cache_dir/suburl"
@@ -264,7 +266,7 @@ b64url_to_hex() {
 }
 
 get_filemoon_links() {
-    response="$(curl -e "$allanime_refr" -s "https://${allanime_base}$1" -A "$agent")"
+    response="$(curl --connect-timeout 6 --max-time "${ANI_CLI_FETCH_TIMEOUT:-20}" -e "$allanime_refr" -s "https://${allanime_base}$1" -A "$agent")"
     _fm_json="$(printf '%s' "$response" | tr -d '\n ' | tr ',' '\n')"
     iv="$(printf '%s' "$_fm_json" | sed -nE 's|^"iv":"([^"]*)"$|\1|p')"
     payload="$(printf '%s' "$_fm_json" | sed -nE 's|^"payload":"([^"]*)"$|\1|p')"
@@ -306,10 +308,10 @@ get_episode_url() {
 
     api_url="${allanime_api}/api?variables=${encoded_vars}&extensions=${encoded_ext}"
 
-    api_resp="$(curl -e "https://youtu-chan.com" -s -A "$agent" -H "Origin: https://youtu-chan.com" "$api_url")"
+    api_resp="$(curl --connect-timeout 6 --max-time "${ANI_CLI_FETCH_TIMEOUT:-20}" -e "https://youtu-chan.com" -s -A "$agent" -H "Origin: https://youtu-chan.com" "$api_url")"
 
     if [ -z "$api_resp" ] || ! printf "%s" "$api_resp" | grep -q "tobeparsed"; then
-        api_resp="$(curl -e "$allanime_refr" -s -H "Content-Type: application/json" -X POST "${allanime_api}/api" --data "{\"variables\":{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"},\"query\":\"$episode_embed_gql\"}" -A "$agent")"
+        api_resp="$(curl --connect-timeout 6 --max-time "${ANI_CLI_FETCH_TIMEOUT:-20}" -e "$allanime_refr" -s -H "Content-Type: application/json" -X POST "${allanime_api}/api" --data "{\"variables\":{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"},\"query\":\"$episode_embed_gql\"}" -A "$agent")"
     fi
 
     if printf "%s" "$api_resp" | grep -q '"tobeparsed"'; then
@@ -321,12 +323,24 @@ get_episode_url() {
     # generate links into sequential files
     cache_dir="$(mktemp -d)"
     providers="1 2 3 4 5"
-    for provider in $providers; do
-        generate_link "$provider" >"$cache_dir"/"$provider" &
-    done
-    wait
-    # select the link with matching quality
-    links=$(cat "$cache_dir"/* | sort -g -r -s)
+    [ "$fast_mode" = 1 ] && providers="1 5 2 3 4"
+    if [ "$fast_mode" = 1 ]; then
+        links=""
+        for provider in $providers; do
+            provider_links="$(generate_link "$provider")"
+            if [ -n "$provider_links" ]; then
+                links="$provider_links"
+                break
+            fi
+        done
+    else
+        for provider in $providers; do
+            generate_link "$provider" >"$cache_dir"/"$provider" &
+        done
+        wait
+        # select the link with matching quality
+        links=$(cat "$cache_dir"/* | sort -g -r -s)
+    fi
     rm -r "$cache_dir"
     select_quality "$quality"
     if printf "%s" "$ep_list" | grep -q "^$ep_no$"; then
@@ -415,7 +429,9 @@ download() {
     case $1 in
         *m3u8*)
             if command -v "yt-dlp" >/dev/null; then
-                yt-dlp --referer "$m3u8_refr" "$1" --no-skip-unavailable-fragments --fragment-retries infinite -N 16 -o "$out_media"
+                ytdlp_n=16
+                [ "$fast_mode" = 1 ] && ytdlp_n=8
+                yt-dlp --referer "$m3u8_refr" "$1" --no-skip-unavailable-fragments --fragment-retries infinite -N "$ytdlp_n" -o "$out_media"
             else
                 ffmpeg -extension_picky 0 -referer "$m3u8_refr" -loglevel error -stats -i "$1" -c copy "$out_media"
             fi
@@ -545,6 +561,7 @@ jellyfin_root="${ANI_CLI_JELLYFIN_ROOT:-$HOME/homelab/data/jellyfin/media/anime}
 jellyfin_name=""
 jellyfin_year=""
 jellyfin_season="${ANI_CLI_JELLYFIN_SEASON:-1}"
+fast_mode=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -606,6 +623,7 @@ while [ $# -gt 0 ]; do
             jellyfin_season="$2"
             shift
             ;;
+        --fast) fast_mode=1 ;;
         -D | --delete)
             : >"$histfile"
             exit 0
